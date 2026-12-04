@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Knowledge Maintainer (中文)"
+  short_description: "维护基于 Obsidian / Markdown Wiki 的工程项目长期知识库"
+  default_prompt: "Use $project-knowledge-maintainer to consult the project knowledge base before starting and persist verified, reusable findings after completing the task."

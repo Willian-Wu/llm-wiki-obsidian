@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Knowledge Maintainer"
+  short_description: "Maintain a verified Obsidian / Markdown engineering knowledge base alongside a code repository"
+  default_prompt: "Use $project-knowledge-maintainer to consult the project knowledge base before starting and persist verified, reusable findings after completing the task."
