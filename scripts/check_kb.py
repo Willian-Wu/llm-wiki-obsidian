@@ -68,6 +68,13 @@ VALID_STATUSES = {
 
 NA_PREFIXES = ("n/a", "不适用", "none", "无")
 
+INDEX_TYPES = {"索引", "index"}
+SNAPSHOT_TYPES = {"需求", "排障", "评审", "feature", "issue", "troubleshooting", "review", "code-review"}
+SNAPSHOT_STATUSES = {"已被替代", "superseded"}
+SNAPSHOT_DIR_PREFIXES = ("04-", "05-", "06-")
+
+PARAM_PREFIXES = (":", "$", "?", "{{", "%{", "@", "#")
+
 PLACEHOLDER_SNIPPETS = (
     "your_",
     "your-",
@@ -120,6 +127,7 @@ class StalenessEntry:
     source_paths: List[str]
     changed_paths: List[str] = field(default_factory=list)
     note: str = ""
+    scope: str = "evergreen"  # "evergreen" | "snapshot"
 
 
 @dataclass
@@ -149,8 +157,12 @@ class AuditReport:
                 "errors": len(self.errors),
                 "warnings": len(self.warnings),
                 "staleness": {
-                    grade: sum(1 for s in self.staleness if s.grade == grade)
-                    for grade in ("green", "yellow", "red", "unknown")
+                    **{
+                        grade: sum(1 for s in self.staleness if s.grade == grade)
+                        for grade in ("green", "yellow", "red", "unknown")
+                    },
+                    "evergreen_red": sum(1 for s in self.staleness if s.grade == "red" and s.scope == "evergreen"),
+                    "snapshot_red": sum(1 for s in self.staleness if s.grade == "red" and s.scope == "snapshot"),
                 },
             },
             "errors": [asdict(i) for i in self.errors],
@@ -280,6 +292,35 @@ def is_ops_or_archive_page(rel_path: str) -> bool:
     return any(part.startswith("90-") for part in parts)
 
 
+def is_index_page(fm: Dict[str, Any]) -> bool:
+    page_type = str(fm.get("type", "")).strip().lower()
+    return page_type in INDEX_TYPES
+
+
+def classify_staleness_scope(rel_path: str, fm: Dict[str, Any]) -> str:
+    explicit = str(fm.get("staleness", "")).strip().lower()
+    if explicit in {"snapshot", "快照"}:
+        return "snapshot"
+    if explicit in {"evergreen", "常青"}:
+        return "evergreen"
+
+    status = str(fm.get("status", "")).strip().lower()
+    if status in SNAPSHOT_STATUSES:
+        return "snapshot"
+
+    page_type = str(fm.get("type", "")).strip().lower()
+    if page_type in SNAPSHOT_TYPES:
+        return "snapshot"
+
+    parts = Path(rel_path).parts
+    for part in parts[:-1]:
+        low = part.lower()
+        if any(part.startswith(prefix) for prefix in SNAPSHOT_DIR_PREFIXES) or "review" in low:
+            return "snapshot"
+
+    return "evergreen"
+
+
 def is_maintenance_log_file(rel_path: str) -> bool:
     p = Path(rel_path)
     low_parts = [part.lower() for part in p.parts]
@@ -335,7 +376,10 @@ def scan_secrets(rel_path: str, text: str) -> List[Issue]:
                 continue
             if rule_name == "env-secret-assignment":
                 var_name = match.group(1)
-                value = match.group(2).lower()
+                raw_value = match.group(2)
+                value = raw_value.lower()
+                if any(raw_value.startswith(prefix) for prefix in PARAM_PREFIXES):
+                    continue
                 if any(snippet in value for snippet in PLACEHOLDER_SNIPPETS):
                     continue
                 if len(set(value)) <= 2:
@@ -403,7 +447,13 @@ def evaluate_git_staleness(
             continue
         if not isinstance(source_paths, list) or not source_paths:
             continue
+        scope = classify_staleness_scope(rel_path, fm)
         if not GIT_HASH_RE.match(commit):
+            note = "Invalid commit hash format"
+            if re.match(r"^[0-9a-fA-F]{7,40}\b", commit) or any(
+                kw in commit.lower() for kw in ("工作树", "dirty", "working tree")
+            ):
+                note = "Invalid commit hash format (keep 7-40 hex chars only; move working-tree notes to `status_detail`)"
             entries.append(
                 StalenessEntry(
                     path=rel_path,
@@ -411,7 +461,8 @@ def evaluate_git_staleness(
                     source_commit=commit,
                     source_checked=str(checked),
                     source_paths=source_paths,
-                    note="Invalid commit hash format",
+                    note=note,
+                    scope=scope,
                 )
             )
             continue
@@ -426,6 +477,7 @@ def evaluate_git_staleness(
                     source_checked=str(checked),
                     source_paths=source_paths,
                     note=f"Commit `{commit}` not found in repository",
+                    scope=scope,
                 )
             )
             continue
@@ -458,6 +510,7 @@ def evaluate_git_staleness(
                     source_paths=source_paths,
                     changed_paths=all_changed,
                     note=note,
+                    scope=scope,
                 )
             )
         elif commit_full == head_full:
@@ -469,6 +522,7 @@ def evaluate_git_staleness(
                     source_checked=str(checked),
                     source_paths=source_paths,
                     note="At current HEAD",
+                    scope=scope,
                 )
             )
         else:
@@ -480,6 +534,7 @@ def evaluate_git_staleness(
                     source_checked=str(checked),
                     source_paths=source_paths,
                     note="Older commit, but listed source_paths unchanged",
+                    scope=scope,
                 )
             )
 
@@ -610,7 +665,7 @@ def audit_kb(
             source_paths = fm.get("source_paths")
 
             is_entry = entry_path is not None and full_path == entry_path
-            exempt = is_entry or is_ops_or_archive_page(rel) or is_na_value(source_checked)
+            exempt = is_entry or is_ops_or_archive_page(rel) or is_index_page(fm) or is_na_value(source_checked)
 
             if isinstance(source_checked, str) and source_checked and not is_na_value(source_checked):
                 if not DATE_RE.match(source_checked):
@@ -768,20 +823,35 @@ def format_report_text(report: AuditReport, lang: str = "en") -> str:
 
     if report.staleness:
         lines.append("")
-        counts = {g: sum(1 for s in report.staleness if s.grade == g) for g in ("red", "yellow", "green", "unknown")}
-        if zh:
-            lines.append(
-                f"来源时效分级 (红={counts['red']}, 黄={counts['yellow']}, 绿={counts['green']}, 未知={counts['unknown']}):"
-            )
-        else:
-            lines.append(
-                f"Source Staleness (RED={counts['red']}, YELLOW={counts['yellow']}, GREEN={counts['green']}, UNKNOWN={counts['unknown']}):"
-            )
         order = {"red": 0, "unknown": 1, "yellow": 2, "green": 3}
-        for s in sorted(report.staleness, key=lambda x: (order[x.grade], x.path)):
-            tag = s.grade.upper()
-            extra = f" | changed: {', '.join(s.changed_paths)}" if s.changed_paths else f" | {s.note}"
-            lines.append(f"  - [{tag}] {s.path} (commit={s.source_commit}, checked={s.source_checked}){extra}")
+        evergreen = [s for s in report.staleness if s.scope == "evergreen"]
+        snapshots = [s for s in report.staleness if s.scope == "snapshot"]
+
+        def _append_staleness_group(title_zh: str, title_en: str, group: List[StalenessEntry]) -> None:
+            if not group:
+                return
+            counts = {g: sum(1 for s in group if s.grade == g) for g in ("red", "yellow", "green", "unknown")}
+            if zh:
+                lines.append(
+                    f"{title_zh} (红={counts['red']}, 黄={counts['yellow']}, 绿={counts['green']}, 未知={counts['unknown']}):"
+                )
+            else:
+                lines.append(
+                    f"{title_en} (RED={counts['red']}, YELLOW={counts['yellow']}, GREEN={counts['green']}, UNKNOWN={counts['unknown']}):"
+                )
+            for s in sorted(group, key=lambda x: (order[x.grade], x.path)):
+                tag = s.grade.upper()
+                extra = f" | changed: {', '.join(s.changed_paths)}" if s.changed_paths else f" | {s.note}"
+                lines.append(f"  - [{tag}] {s.path} (commit={s.source_commit}, checked={s.source_checked}){extra}")
+
+        _append_staleness_group("来源时效分级 — 常青专题页", "Source Staleness — Evergreen Pages", evergreen)
+        if evergreen and snapshots:
+            lines.append("")
+        _append_staleness_group(
+            "来源时效分级 — 历史快照页（工单/评审/已替代，仅供参考）",
+            "Source Staleness — Snapshot Pages (tickets/reviews/superseded, info only)",
+            snapshots,
+        )
 
     return "\n".join(lines)
 
@@ -821,18 +891,31 @@ def format_report_markdown(report: AuditReport, lang: str = "en") -> str:
             lines.append(f"- **[{warn.code}]** {loc}: {warn.message}")
 
     if report.staleness:
-        lines.append("")
-        lines.append("### 来源时效分级" if zh else "### Source Staleness")
-        lines.append("")
-        if zh:
-            lines.append("| 分级 | 页面 | Commit | 上次核对 | 说明 |")
-        else:
-            lines.append("| Grade | Page | Commit | Checked | Notes |")
-        lines.append("| --- | --- | --- | --- | --- |")
         order = {"red": 0, "unknown": 1, "yellow": 2, "green": 3}
-        for s in sorted(report.staleness, key=lambda x: (order[x.grade], x.path)):
-            note = f"Changed: `{'`, `'.join(s.changed_paths)}`" if s.changed_paths else s.note
-            lines.append(f"| **{s.grade.upper()}** | `{s.path}` | `{s.source_commit}` | `{s.source_checked}` | {note} |")
+        evergreen = [s for s in report.staleness if s.scope == "evergreen"]
+        snapshots = [s for s in report.staleness if s.scope == "snapshot"]
+
+        def _append_md_group(heading_zh: str, heading_en: str, group: List[StalenessEntry]) -> None:
+            if not group:
+                return
+            lines.append("")
+            lines.append(heading_zh if zh else heading_en)
+            lines.append("")
+            if zh:
+                lines.append("| 分级 | 页面 | Commit | 上次核对 | 说明 |")
+            else:
+                lines.append("| Grade | Page | Commit | Checked | Notes |")
+            lines.append("| --- | --- | --- | --- | --- |")
+            for s in sorted(group, key=lambda x: (order[x.grade], x.path)):
+                note = f"Changed: `{'`, `'.join(s.changed_paths)}`" if s.changed_paths else s.note
+                lines.append(f"| **{s.grade.upper()}** | `{s.path}` | `{s.source_commit}` | `{s.source_checked}` | {note} |")
+
+        _append_md_group("### 来源时效分级（常青专题页）", "### Source Staleness (Evergreen Pages)", evergreen)
+        _append_md_group(
+            "### 来源时效分级（历史快照页 — 仅供参考）",
+            "### Source Staleness (Snapshot Pages — Info Only)",
+            snapshots,
+        )
 
     return "\n".join(lines)
 
@@ -866,7 +949,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fail-on-red",
         action="store_true",
-        help="Exit with non-zero status if any page is graded RED (stale).",
+        help="Exit with non-zero status if any evergreen page is graded RED (stale).",
+    )
+    parser.add_argument(
+        "--include-snapshot-red",
+        action="store_true",
+        help="When used with --fail-on-red, also fail if snapshot pages (tickets/reviews/superseded) are graded RED.",
     )
     return parser
 
@@ -901,7 +989,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(format_report_text(report, lang=args.lang))
 
-    has_red = any(s.grade == "red" for s in report.staleness)
+    has_red = any(
+        s.grade == "red" and (args.include_snapshot_red or s.scope == "evergreen") for s in report.staleness
+    )
     if not report.ok or (args.fail_on_red and has_red):
         return 1
     return 0

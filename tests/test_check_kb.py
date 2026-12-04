@@ -343,6 +343,159 @@ source_commit: N/A
             self.assertTrue(report.ok)
             self.assertTrue(any(w.code == "oversized-maintenance-log" for w in report.warnings))
 
+    def test_sql_named_param_not_flagged_as_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            _write(
+                kb / "00-Index.md",
+                """---
+tags: [demo]
+type: reference
+status: in-maintenance
+updated: 2026-11-18
+source_checked: N/A
+source_commit: N/A
+---
+
+```sql
+SELECT * FROM sub_log
+WHERE android_purchase_token = :purchase_token
+   OR api_key = $1
+   OR client_secret = {{secret_placeholder}};
+```
+""",
+            )
+            report = check_kb.audit_kb(kb)
+            self.assertTrue(report.ok, f"Unexpected secret false positives: {report.errors}")
+
+    def test_index_type_exempt_from_source_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            _write(
+                kb / "00-Index.md",
+                """---
+tags: [demo]
+type: 索引
+status: 维护中
+updated: 2026-11-18
+---
+- [[Sub-Index]]
+""",
+            )
+            _write(
+                kb / "04-Features" / "Sub-Index.md",
+                """---
+tags: [demo]
+type: 索引
+status: 维护中
+updated: 2026-11-18
+---
+# Sub Index
+""",
+            )
+            report = check_kb.audit_kb(kb)
+            self.assertTrue(report.ok, f"Sub-index should be exempt: {report.errors}")
+
+    def test_staleness_scope_separates_evergreen_and_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            kb = base / "kb"
+            repo.mkdir()
+            kb.mkdir()
+
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "demo@example.com")
+            _git(repo, "config", "user.name", "Demo User")
+
+            _write(repo / "src" / "app.ts", "export const v = 1;\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            c1 = _git(repo, "rev-parse", "--short", "HEAD")
+
+            _write(repo / "src" / "app.ts", "export const v = 2;\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "update")
+            c2 = _git(repo, "rev-parse", "--short", "HEAD")
+
+            _write(
+                kb / "00-Index.md",
+                """---
+tags: [demo]
+type: index
+status: in-maintenance
+updated: 2026-11-18
+---
+- [[Arch-Overview]]
+- [[ORD-101-Ticket]]
+- [[Dirty-Commit-Hint]]
+""",
+            )
+            _write(
+                kb / "01-Overview" / "Arch-Overview.md",
+                f"""---
+tags: [demo]
+type: 架构
+status: 维护中
+updated: 2026-11-18
+source_checked: 2026-11-18
+source_commit: {c2}
+source_paths:
+  - src/app.ts
+---
+# Arch
+""",
+            )
+            _write(
+                kb / "04-Features" / "ORD-101-Ticket.md",
+                f"""---
+tags: [demo]
+type: 需求
+status: 已验证
+updated: 2026-11-18
+source_checked: 2026-11-18
+source_commit: {c1}
+source_paths:
+  - src/app.ts
+---
+# Ticket
+""",
+            )
+            _write(
+                kb / "05-Issues" / "Dirty-Commit-Hint.md",
+                f"""---
+tags: [demo]
+type: 排障
+status: 待部署验证
+updated: 2026-11-18
+source_checked: 2026-11-18
+source_commit: {c1} + 工作树
+source_paths:
+  - src/app.ts
+---
+# Dirty Commit
+""",
+            )
+
+            report = check_kb.audit_kb(kb, repo_root=repo)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+            by_path = {s.path: s for s in report.staleness}
+            self.assertEqual(by_path["01-Overview/Arch-Overview.md"].scope, "evergreen")
+            self.assertEqual(by_path["01-Overview/Arch-Overview.md"].grade, "green")
+            self.assertEqual(by_path["04-Features/ORD-101-Ticket.md"].scope, "snapshot")
+            self.assertEqual(by_path["04-Features/ORD-101-Ticket.md"].grade, "red")
+            self.assertIn("status_detail", by_path["05-Issues/Dirty-Commit-Hint.md"].note)
+
+            summary = report.to_dict()["summary"]["staleness"]
+            self.assertEqual(summary["evergreen_red"], 0)
+            self.assertEqual(summary["snapshot_red"], 1)
+
+            # --fail-on-red ignores snapshot RED by default, fails with --include-snapshot-red
+            rc_default = check_kb.main([str(kb), "--repo", str(repo), "--fail-on-red"])
+            self.assertEqual(rc_default, 0)
+            rc_strict = check_kb.main([str(kb), "--repo", str(repo), "--fail-on-red", "--include-snapshot-red"])
+            self.assertEqual(rc_strict, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
